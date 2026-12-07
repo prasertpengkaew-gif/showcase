@@ -3,6 +3,7 @@ import type { GestureRecognizer } from '@mediapipe/tasks-vision';
 import questions from '../data/quizQuestions.json';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { cameraProblem, type CameraProblem } from '../lib/camera';
+import { pickVoice, splitByLanguage, toSpeech } from '../lib/quizSpeech';
 import './QuizGame.css';
 
 const MODEL_URL = '/models/hand/gesture_recognizer.task';
@@ -96,17 +97,97 @@ function playSound(kind: 'correct' | 'wrong' | 'next' | 'win') {
   window.setTimeout(() => void ctx.close(), kind === 'win' ? 1600 : 950);
 }
 
-function speakThai(text: string, rate = 0.92) {
-  if (!('speechSynthesis' in window)) return;
+// Chrome can garbage-collect queued utterances and then never fire their events.
+let queuedUtterances: SpeechSynthesisUtterance[] = [];
+// Browsers can report "not speaking" for a moment between queued utterances, so the music
+// follows this deadline instead. It is pushed forward while speaking and cleared when it ends.
+let narrationUntil = 0;
+let narrationRun = 0;
+const isNarrating = () => Date.now() < narrationUntil || Boolean(window.speechSynthesis?.speaking || window.speechSynthesis?.pending);
+
+/** Reads each part as its own utterance, which gives a natural pause between them. */
+function speak(parts: string[], rate = 0.9, onDone?: () => void) {
+  if (!('speechSynthesis' in window)) {
+    onDone?.();
+    return;
+  }
   window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = 'th-TH';
-  utterance.rate = rate;
-  utterance.pitch = 1.05;
-  const thaiVoices = window.speechSynthesis.getVoices().filter((voice) => voice.lang.toLowerCase().startsWith('th'));
-  const localThaiVoices = thaiVoices.filter((voice) => voice.localService);
-  utterance.voice = localThaiVoices.find((voice) => /microsoft|natural/i.test(voice.name)) ?? localThaiVoices[0] ?? null;
-  window.speechSynthesis.speak(utterance);
+  const run = ++narrationRun;
+  narrationUntil = Date.now() + 30000;
+  const voices = window.speechSynthesis.getVoices();
+  queuedUtterances = parts.flatMap(splitByLanguage).map(({ text, lang }) => {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = lang;
+    utterance.rate = rate;
+    const voice = pickVoice(voices, lang);
+    if (voice) utterance.voice = voice;
+    return utterance;
+  });
+  const last = queuedUtterances[queuedUtterances.length - 1];
+  if (!last) {
+    narrationUntil = 0;
+    onDone?.();
+    return;
+  }
+  const finish = () => {
+    // A cancelled older run must not touch the newer run's deadline.
+    if (run === narrationRun) narrationUntil = Date.now() + 500;
+    onDone?.();
+  };
+  last.onend = finish;
+  last.onerror = finish;
+  queuedUtterances.forEach((utterance) => window.speechSynthesis.speak(utterance));
+}
+
+/** iOS Safari only allows later speech after one utterance is started by a tap. */
+let speechUnlocked = false;
+function unlockSpeech() {
+  // One silent utterance per page is enough; real speech always cancels the queue first.
+  if (speechUnlocked || !('speechSynthesis' in window) || window.speechSynthesis.speaking) return;
+  speechUnlocked = true;
+  const silent = new SpeechSynthesisUtterance(' ');
+  silent.volume = 0;
+  window.speechSynthesis.speak(silent);
+}
+
+/** Runs the callback once voices are listed, or after 1s on browsers that never list them. */
+function whenVoicesReady(callback: () => void) {
+  const synth = window.speechSynthesis;
+  if (!synth || synth.getVoices().length > 0) {
+    callback();
+    return () => {};
+  }
+  let done = false;
+  const cleanup = () => {
+    done = true;
+    window.clearTimeout(timer);
+    synth.removeEventListener?.('voiceschanged', run);
+  };
+  const run = () => {
+    if (done) return;
+    cleanup();
+    callback();
+  };
+  const timer = window.setTimeout(run, 1000);
+  synth.addEventListener?.('voiceschanged', run);
+  return cleanup;
+}
+
+/** True once the browser has listed its voices and none of them is Thai. */
+function useMissingThaiVoice() {
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    const synth = window.speechSynthesis;
+    if (!synth) return;
+    const check = () => {
+      const voices = synth.getVoices();
+      setMissing(voices.length > 0 && !pickVoice(voices, 'th-TH'));
+    };
+    check();
+    synth.addEventListener?.('voiceschanged', check);
+    return () => synth.removeEventListener?.('voiceschanged', check);
+  }, []);
+  return missing;
 }
 
 function SubjectAnimation({ subject, compact = false }: { subject: string; compact?: boolean }) {
@@ -139,6 +220,9 @@ export default function QuizGame() {
   const questionRef = useRef<Question | undefined>(undefined);
   const selectedRef = useRef<number | null>(null);
   const questionVersionRef = useRef(0);
+  const feedbackTimersRef = useRef<number[]>([]);
+  const feedbackTokenRef = useRef(0);
+  const answeredAtRef = useRef(0);
   const [grade, setGrade] = useState(1);
   const [subject, setSubject] = useState('');
   const [screen, setScreen] = useState<Screen>('grade');
@@ -151,6 +235,8 @@ export default function QuizGame() {
   const [sounds, setSounds] = useState(true);
   const [musicEnabled, setMusicEnabled] = useState(true);
   const [streak, setStreak] = useState(0);
+  const [feedbackSpeaking, setFeedbackSpeaking] = useState(false);
+  const missingThaiVoice = useMissingThaiVoice();
   const [handVisible, setHandVisible] = useState(false);
   const backgroundSubject = Math.max(0, SUBJECTS.indexOf(subject));
   const subjectPalettes = [
@@ -198,10 +284,12 @@ export default function QuizGame() {
       if (!musicEnabledRef.current || context.state === 'closed') return;
       const subjectIndex = Math.max(0, SUBJECTS.indexOf(subjectRef.current));
       const melody = melodies[subjectIndex];
-      const step = musicStepRef.current++;
+      // The music rests while the narrator is talking, so words stay clear.
+      const narrating = isNarrating();
+      const step = narrating ? 0 : musicStepRef.current++;
       const frequency = melody[step % melody.length];
       const now = context.currentTime;
-      const notes = step % 4 === 0 ? [frequency, frequency * 1.5] : [frequency];
+      const notes = narrating ? [] : step % 4 === 0 ? [frequency, frequency * 1.5] : [frequency];
       notes.forEach((note, index) => {
         const oscillator = context.createOscillator();
         const gain = context.createGain();
@@ -234,18 +322,57 @@ export default function QuizGame() {
     if (screen !== 'home') startMusic();
   };
 
+  const stopSpeech = useCallback(() => {
+    feedbackTokenRef.current += 1;
+    narrationRun += 1;
+    narrationUntil = 0;
+    feedbackTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    feedbackTimersRef.current = [];
+    setFeedbackSpeaking(false);
+    window.speechSynthesis?.cancel();
+  }, []);
+
+  const toggleSounds = () => {
+    if (soundRef.current) stopSpeech();
+    soundRef.current = !soundRef.current;
+    if (soundRef.current) unlockSpeech();
+    setSounds(soundRef.current);
+  };
+
   const readQuestion = useCallback(() => {
     if (!question) return;
-    const spokenChoices = question.choices
-      .map((choice, index) => `ตัวเลือก ${LETTERS[index]} ${formatMath(choice)}`)
-      .join(' ... ');
-    speakThai(`โจทย์ ${formatMath(question.question)} ... ${spokenChoices}`);
-  }, [question]);
+    stopSpeech();
+    const parts = [
+      toSpeech(formatMath(question.question)),
+      ...question.choices.map((choice, index) => `ตัวเลือก ${LETTERS[index]}. ${toSpeech(formatMath(choice))}`),
+    ];
+    if (selectedRef.current === null) {
+      speak(parts);
+      return;
+    }
+    // Replaying after an answer: hold the auto-advance until the reading ends.
+    const token = feedbackTokenRef.current;
+    const done = () => {
+      if (token === feedbackTokenRef.current) setFeedbackSpeaking(false);
+    };
+    setFeedbackSpeaking(true);
+    // Safety net: if the browser never reports the end, silence it before moving on.
+    feedbackTimersRef.current = [window.setTimeout(() => { window.speechSynthesis?.cancel(); done(); }, 30000)];
+    speak(parts, 0.9, done);
+  }, [question, stopSpeech]);
 
   useEffect(() => {
     if (screen !== 'question' || !question) return;
-    const timer = window.setTimeout(readQuestion, 350);
-    return () => window.clearTimeout(timer);
+    let cancelWait = () => {};
+    const timer = window.setTimeout(() => {
+      cancelWait = whenVoicesReady(() => {
+        if (soundRef.current) readQuestion();
+      });
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      cancelWait();
+    };
   }, [screen, question, readQuestion]);
 
   const answer = useCallback((index: number) => {
@@ -258,11 +385,27 @@ export default function QuizGame() {
       setScore((value) => value + 1);
       setStreak((value) => value + 1);
     } else setStreak(0);
+    stopSpeech();
+    answeredAtRef.current = Date.now();
     if (soundRef.current) {
-      playSound(correct ? (streak > 0 && (streak + 1) % 5 === 0 ? 'win' : 'correct') : 'wrong');
-      window.setTimeout(() => speakThai(correct ? 'เก่งมาก ตอบถูกแล้ว' : 'ยังไม่ใช่นะ ลองอีกครั้ง', 0.9), correct ? 750 : 180);
+      const effect = correct ? (streak > 0 && (streak + 1) % 5 === 0 ? 'win' : 'correct') : 'wrong';
+      playSound(effect);
+      const message = correct
+        ? ['เก่งมาก ตอบถูกแล้ว']
+        : ['ยังไม่ใช่นะ', `คำตอบคือ ตัวเลือก ${LETTERS[currentQuestion.answer]}. ${toSpeech(formatMath(currentQuestion.choices[currentQuestion.answer]))}`];
+      const token = feedbackTokenRef.current;
+      const done = () => {
+        if (token === feedbackTokenRef.current) setFeedbackSpeaking(false);
+      };
+      setFeedbackSpeaking(true);
+      feedbackTimersRef.current = [
+        // Start talking after the sound effect has finished.
+        window.setTimeout(() => speak(message, 0.9, done), { correct: 1000, win: 1500, wrong: 450 }[effect]),
+        // Some browsers never fire onend, so never hold the game longer than this.
+        window.setTimeout(() => { window.speechSynthesis?.cancel(); done(); }, 12000),
+      ];
     }
-  }, [streak]);
+  }, [streak, stopSpeech]);
 
   const stopCamera = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
@@ -276,10 +419,10 @@ export default function QuizGame() {
   useEffect(() => () => {
     stopCamera();
     stopMusic();
-    window.speechSynthesis?.cancel();
+    stopSpeech();
     recognizerRef.current?.close();
     recognizerRef.current = null;
-  }, [stopCamera, stopMusic]);
+  }, [stopCamera, stopMusic, stopSpeech]);
 
   const startCamera = async (): Promise<boolean> => {
     if (status === 'running') return true;
@@ -376,22 +519,24 @@ export default function QuizGame() {
   };
 
   const nextQuestion = useCallback(() => {
+    stopSpeech();
     questionVersionRef.current += 1;
     setQuestionIndex((value) => value + 1);
     selectedRef.current = null;
     setSelected(null);
     setPointer(null);
     if (status === 'running') playSound('next');
-  }, [status]);
+  }, [status, stopSpeech]);
 
   useEffect(() => {
-    if (screen !== 'question' || selected === null) return;
-    const timer = window.setTimeout(nextQuestion, 2200);
+    if (screen !== 'question' || selected === null || feedbackSpeaking) return;
+    // At least 2.2s on screen, and a short pause after the spoken answer ends.
+    const timer = window.setTimeout(nextQuestion, Math.max(600, 2200 - (Date.now() - answeredAtRef.current)));
     return () => window.clearTimeout(timer);
-  }, [screen, selected, questionIndex, nextQuestion]);
+  }, [screen, selected, questionIndex, feedbackSpeaking, nextQuestion]);
   const changeGrade = (value: number) => { questionVersionRef.current += 1; setGrade(value); setQuestionIndex(0); setSelected(null); selectedRef.current = null; setScore(0); setStreak(0); };
   const changeSubject = (value: string) => { questionVersionRef.current += 1; setSubject(value); setQuestionIndex(0); setSelected(null); selectedRef.current = null; setScore(0); setStreak(0); };
-  const chooseAnotherSubject = () => { questionVersionRef.current += 1; setScreen('home'); };
+  const chooseAnotherSubject = () => { stopSpeech(); questionVersionRef.current += 1; setScreen('home'); };
   const cameraStatus: Partial<Record<Status, string>> = {
     idle: 'กดเปิดการควบคุมด้วยมือ แล้วชี้นิ้วไปที่ปุ่มบนหน้าจอ',
     loading: 'กำลังเตรียมระบบตรวจจับมือ…',
@@ -469,7 +614,7 @@ export default function QuizGame() {
         </div>
 
         <div className="quiz-game-toggles absolute right-[5%] top-[5%] z-20 flex max-w-[55%] flex-wrap items-center justify-end gap-2">
-          <button type="button" onClick={() => setSounds(value => !value)} aria-pressed={sounds} className="quiz-game-toggle rounded-full border border-white/80 bg-white/65 px-3 py-2 text-xs font-extrabold shadow-sm backdrop-blur sm:text-sm"><span className="quiz-toggle-icon" aria-hidden="true">{sounds ? '🔊' : '🔇'}</span><span>{sounds ? 'เสียงเปิด' : 'ปิดเสียง'}</span></button>
+          <button type="button" onClick={toggleSounds} aria-pressed={sounds} className="quiz-game-toggle rounded-full border border-white/80 bg-white/65 px-3 py-2 text-xs font-extrabold shadow-sm backdrop-blur sm:text-sm"><span className="quiz-toggle-icon" aria-hidden="true">{sounds ? '🔊' : '🔇'}</span><span>{sounds ? 'เสียงเปิด' : 'ปิดเสียง'}</span></button>
           <button type="button" onClick={toggleMusic} aria-pressed={musicEnabled} className="quiz-game-toggle rounded-full border border-white/80 bg-white/65 px-3 py-2 text-xs font-extrabold shadow-sm backdrop-blur sm:text-sm"><span className="quiz-toggle-icon" aria-hidden="true">{musicEnabled ? '🎵' : '🔕'}</span><span>{musicEnabled ? 'เพลงเปิด' : 'เพลงปิด'}</span></button>
           {status === 'running'
             ? <button type="button" onClick={() => { stopCamera(); setStatus('idle'); setHandVisible(false); }} className="quiz-game-toggle rounded-full border border-white/80 bg-white/65 px-3 py-2 text-xs font-extrabold shadow-sm backdrop-blur sm:text-sm"><span className={'quiz-toggle-icon ' + (handVisible ? 'is-ready' : 'is-searching')} aria-hidden="true">✋</span><span>{handVisible ? 'มือพร้อม · ปิดกล้อง' : 'กำลังหามือ · ปิดกล้อง'}</span></button>
@@ -484,7 +629,7 @@ export default function QuizGame() {
               const art = SUBJECT_ART[item];
               const subjectClass = ['science', 'math', 'thai', 'social', 'english'][index];
               const placement = index < 3 ? 'sm:col-span-2' : 'sm:col-span-3';
-              return <button key={item} type="button" onClick={() => { subjectRef.current = item; changeSubject(item); if (musicEnabledRef.current) startMusic(); setScreen('question'); }} className={`quiz-subject-card quiz-subject-card-${subjectClass} ${placement}`}>
+              return <button key={item} type="button" onClick={() => { if (soundRef.current) unlockSpeech(); subjectRef.current = item; changeSubject(item); if (musicEnabledRef.current) startMusic(); setScreen('question'); }} className={`quiz-subject-card quiz-subject-card-${subjectClass} ${placement}`}>
                 <span className="quiz-subject-icon" aria-hidden="true">{art.icon}</span>
                 <span className="quiz-subject-name">{index === 4 ? <><small>GB</small> ภาษาอังกฤษ</> : item.replace('วิชา', '')}</span>
                 <span className="quiz-subject-star" aria-hidden="true">✦</span>
@@ -514,6 +659,7 @@ export default function QuizGame() {
                 <span className="quiz-meta-chip">{question.subject.replace(/ \(ป\.\d\)/, '')} · ข้อ {(questionIndex % list.length) + 1}/{list.length}</span>
                 <span className="quiz-meta-chip quiz-score-chip">⭐ {score} คะแนน</span>
                 <button type="button" onClick={readQuestion} className="quiz-listen-button"><span className="quiz-action-icon" aria-hidden="true">🔊</span>ฟังโจทย์และตัวเลือก</button>
+                {missingThaiVoice && <span role="status" className="quiz-meta-chip">เครื่องนี้ไม่มีเสียงภาษาไทย</span>}
               </div>
               <h2 className="quiz-question-title max-w-4xl text-balance text-2xl font-black leading-snug sm:text-4xl lg:text-5xl">{formatMath(question.question)}</h2>
               {selected !== null && <p role="status" aria-live="polite" className={'quiz-answer-feedback mt-4 text-lg font-black sm:text-2xl ' + (selected === question.answer ? 'is-correct' : 'is-wrong')}>{selected === question.answer ? 'เก่งมาก! ตอบถูกแล้ว 🎉' : 'ยังไม่ใช่นะ · คำตอบคือ ' + LETTERS[question.answer] + ' ' + formatMath(question.choices[question.answer])}</p>}
