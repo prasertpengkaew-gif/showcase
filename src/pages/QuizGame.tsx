@@ -9,6 +9,7 @@ import './QuizGame.css';
 const MODEL_URL = '/models/hand/gesture_recognizer.task';
 const WASM_BASE = '/mediapipe';
 const LETTERS = ['ก', 'ข', 'ค'];
+const SPOKEN_CHOICE_LABELS = ['ตัวเลือกที่หนึ่ง', 'ตัวเลือกที่สอง', 'ตัวเลือกที่สาม'];
 const SUBJECTS = ['วิชาวิทยาศาสตร์', 'วิชาคณิตศาสตร์', 'วิชาภาษาไทย', 'วิชาสังคมศึกษา', 'วิชาภาษาอังกฤษ'];
 const SUBJECT_ART: Record<string, { icon: string; color: string; hint: string }> = {
   'วิชาวิทยาศาสตร์': { icon: '🧪', color: 'border-emerald-200 bg-emerald-50', hint: 'สำรวจธรรมชาติและสิ่งรอบตัว' },
@@ -106,7 +107,7 @@ let narrationRun = 0;
 const isNarrating = () => Date.now() < narrationUntil || Boolean(window.speechSynthesis?.speaking || window.speechSynthesis?.pending);
 
 /** Reads each part as its own utterance, which gives a natural pause between them. */
-function speak(parts: string[], rate = 0.9, onDone?: () => void) {
+function speak(parts: string[], rate = 0.82, onDone?: () => void) {
   if (!('speechSynthesis' in window)) {
     onDone?.();
     return;
@@ -365,7 +366,7 @@ export default function QuizGame() {
     stopSpeech();
     const parts = [
       toSpeech(formatMath(question.question)),
-      ...question.choices.map((choice, index) => `ตัวเลือก ${LETTERS[index]}. ${toSpeech(formatMath(choice))}`),
+      ...question.choices.map((choice, index) => `${SPOKEN_CHOICE_LABELS[index]}. ${toSpeech(formatMath(choice))}`),
     ];
     if (selectedRef.current === null) {
       speak(parts);
@@ -379,7 +380,7 @@ export default function QuizGame() {
     setFeedbackSpeaking(true);
     // Safety net: if the browser never reports the end, silence it before moving on.
     feedbackTimersRef.current = [window.setTimeout(() => { window.speechSynthesis?.cancel(); done(); }, 30000)];
-    speak(parts, 0.9, done);
+    speak(parts, 0.82, done);
   }, [question, stopSpeech]);
 
   useEffect(() => {
@@ -413,7 +414,7 @@ export default function QuizGame() {
       playSound(effect);
       const message = correct
         ? ['เก่งมาก ตอบถูกแล้ว']
-        : ['ยังไม่ใช่นะ', `คำตอบคือ ตัวเลือก ${LETTERS[currentQuestion.answer]}. ${toSpeech(formatMath(currentQuestion.choices[currentQuestion.answer]))}`];
+        : ['ยังไม่ใช่นะ', `คำตอบคือ ${SPOKEN_CHOICE_LABELS[currentQuestion.answer]}. ${toSpeech(formatMath(currentQuestion.choices[currentQuestion.answer]))}`];
       const token = feedbackTokenRef.current;
       const done = () => {
         if (token === feedbackTokenRef.current) setFeedbackSpeaking(false);
@@ -421,7 +422,7 @@ export default function QuizGame() {
       setFeedbackSpeaking(true);
       feedbackTimersRef.current = [
         // Start talking after the sound effect has finished.
-        window.setTimeout(() => speak(message, 0.9, done), { correct: 1000, win: 1500, wrong: 450 }[effect]),
+        window.setTimeout(() => speak(message, 0.82, done), { correct: 1000, win: 1500, wrong: 450 }[effect]),
         // Some browsers never fire onend, so never hold the game longer than this.
         window.setTimeout(() => { window.speechSynthesis?.cancel(); done(); }, 12000),
       ];
