@@ -115,6 +115,12 @@ function speak(parts: string[], rate = 0.9, onDone?: () => void) {
   const run = ++narrationRun;
   narrationUntil = Date.now() + 30000;
   const voices = window.speechSynthesis.getVoices();
+  // Never let a missing Thai voice produce misleading English narration.
+  if (!pickVoice(voices, 'th-TH')) {
+    narrationUntil = 0;
+    onDone?.();
+    return;
+  }
   queuedUtterances = parts.flatMap(splitByLanguage).map(({ text, lang }) => {
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = lang;
@@ -168,7 +174,7 @@ function whenVoicesReady(callback: () => void) {
     cleanup();
     callback();
   };
-  const timer = window.setTimeout(run, 1000);
+  const timer = window.setTimeout(run, 3000);
   synth.addEventListener?.('voiceschanged', run);
   return cleanup;
 }
@@ -178,14 +184,29 @@ function useMissingThaiVoice() {
   const [missing, setMissing] = useState(false);
   useEffect(() => {
     const synth = window.speechSynthesis;
-    if (!synth) return;
+    if (!synth) {
+      setMissing(true);
+      return;
+    }
+    let timer: number | undefined = window.setTimeout(() => {
+      if (!synth.getVoices().length) setMissing(true);
+    }, 3000);
+
     const check = () => {
       const voices = synth.getVoices();
-      setMissing(voices.length > 0 && !pickVoice(voices, 'th-TH'));
+      if (!voices.length) return;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+      setMissing(!pickVoice(voices, 'th-TH'));
     };
     check();
     synth.addEventListener?.('voiceschanged', check);
-    return () => synth.removeEventListener?.('voiceschanged', check);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      synth.removeEventListener?.('voiceschanged', check);
+    };
   }, []);
   return missing;
 }
