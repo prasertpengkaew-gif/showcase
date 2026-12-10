@@ -364,9 +364,13 @@ export default function QuizGame() {
   const readQuestion = useCallback(() => {
     if (!question) return;
     stopSpeech();
+    const isEnglishSpellingQuestion = /^Choose the correct spelling/i.test(question.question);
     const parts = [
       toSpeech(formatMath(question.question)),
-      ...question.choices.map((choice, index) => `${SPOKEN_CHOICE_LABELS[index]}. ${toSpeech(formatMath(choice))}`),
+      ...question.choices.map((choice, index) => {
+        const spelledChoice = isEnglishSpellingQuestion ? ` สะกดทีละตัว ${choice.split('').join(' ')}` : '';
+        return `${SPOKEN_CHOICE_LABELS[index]}. ${toSpeech(formatMath(choice))}${spelledChoice}`;
+      }),
     ];
     if (selectedRef.current === null) {
       speak(parts);

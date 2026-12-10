@@ -9,6 +9,7 @@ const OPERATORS: Record<string, string> = {
 
 export function toSpeech(text: string): string {
   return text
+    .replace(/(\d{1,2})\.00\s*น\./g, '$1 นาฬิกา')
     .replace(/(?<=[A-Za-z]\s*)_{2,}|_{2,}(?=\s*[A-Za-z])/g, ' blank ')
     .replace(/_{2,}/g, ' เว้นว่าง ')
     .replace(/\s*->\s*/g, ' แล้วเป็น ')
