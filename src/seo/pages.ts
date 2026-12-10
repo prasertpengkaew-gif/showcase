@@ -413,6 +413,18 @@ export const staticPages: SeoPage[] = [
     },
   },
   {
+    path: '/quiz-game',
+    priority: 0.6,
+    th: {
+      title: 'เกมตอบคำถามสำหรับเด็ก ป.1–3 | TheNerdStudio',
+      description: 'เกมความรู้ในเบราว์เซอร์สำหรับเด็กประถม เลือกวิชาและชั้นเรียน ฟังโจทย์กับตัวเลือก แล้วตอบด้วยการแตะ เมาส์ หรือท่ามือ',
+    },
+    en: {
+      title: 'Little Orbit Quiz Game for Grades 1–3 | TheNerdStudio',
+      description: 'A browser quiz for primary students. Choose a subject and grade, listen to each Thai question and its choices, and answer by touch, mouse or hand gesture.',
+    },
+  },
+  {
     path: '/motion-game',
     priority: 0.6,
     th: {
